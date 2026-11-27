@@ -50,6 +50,10 @@ Aave: every token above:
 bin/bitty position <protocol> <token address>
 ```
 
+These positions are net of Bitty's yield fee (5% of what each earned, paid at the next withdrawal);
+`bin/bitty yield-fee <protocol> <token address>` shows what each owes — list it beside a non-zero
+position.
+
 And pending withdrawals:
 
 ```bash

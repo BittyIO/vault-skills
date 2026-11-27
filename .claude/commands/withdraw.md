@@ -54,11 +54,18 @@ Several → list them with their positions and ask which.
 
 ### 5. Preview and confirm
 
+The position is already net of Bitty's yield fee (5% of what it earned). Read what is owed:
+```bash
+bin/bitty yield-fee <protocol> <address>
+```
+
 ```
 Withdraw
   Vault     : <vault>
   Asset     : <amount or "all"> <symbol>
   From      : <name> (<protocol>), position <position, human>
+  Yield fee : <fee owed, human> <symbol> (5% of earnings) — paid with this withdrawal, unless it is
+              a partial one owing under 100 of a stablecoin / 0.1 of anything else; 0 → omit
 ```
 
 Ask: "Withdraw? (yes/no)". Stop on anything but yes.

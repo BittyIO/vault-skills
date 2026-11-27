@@ -1,0 +1,734 @@
+#!/usr/bin/env python3
+"""vault-ui — a read-only terminal dashboard for a BittyVault.
+
+    bin/bitty ui            full-screen dashboard (q quit, r refresh, ↑/↓ history, enter opens the tx)
+    bin/bitty ui --once     plain-text snapshot, for pipes and for Claude
+    --network sepolia|mainnet|base|arbitrum|robinhood, --vault 0x…   look at another network or vault than .env names
+
+Chain reads go through bin/bitty (same .env, network and RPC as the skills); prices, the operation
+history and the value series come from the Bitty API the web app uses. Nothing here signs or sends,
+so it needs no key: PRIVATE_KEY, when set, only labels "you".
+"""
+
+import curses
+import json
+import math
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BITTY = os.path.join(ROOT, "bin", "bitty")
+API = "https://bitty.io"
+ZERO = "0x0000000000000000000000000000000000000000"
+COW_SETTLEMENT = "0x9008d19f58aabd9ed0d60971565aa8510560ab41"
+# The vault's relay-fee sinks (web: src/lib/market-trades.ts). A leg out to one is a fee, not a move.
+FEE_COLLECTORS = {
+    "0xf0e7f6998b362bd15cf819c7ebfcace8865feca0",
+    "0x5837c8f4963f694c59e53445c070acb266187bf1",
+    "0x76dc42c2e0ef4fb02600430cb0d3a68d015c30aa",
+}
+# Tokens each protocol lineage can hold, as in /vault-balances.
+PROTOCOL_TOKENS = {"Lido": ["WETH"], "Sky": ["USDC"]}
+PERMS = [(1, "YIELD"), (2, "SUPPLY"), (4, "MARKET_TRADE"), (8, "INTENT")]
+LOCKS = {0: "unlocked", 1: "emergency lock", 2: "locked forever"}
+ACTION_NAMES = {
+    "marketSell": "Market sell", "marketBuy": "Market buy", "deposit": "Deposit to protocol",
+    "withdraw": "Withdraw from protocol", "withdraws": "Withdraw from protocols",
+    "claimWithdrawal": "Claim withdrawal", "claimWithdrawals": "Claim withdrawals",
+    "cancelIntentOrders": "Cancel orders", "cancelIntentOrder": "Cancel order",
+    "approveIntentSpender": "Approve CoW", "send": "Send", "batchSend": "Send (batch)",
+    "sendToWhitelistedRecipient": "Send", "sendAndAddWhitelistedRecipient": "Send",
+    "setAssetManager": "Set asset manager", "updateRisk": "Update risk settings",
+    "emergencyLock": "Emergency lock", "foreverLock": "Forever lock", "unlock": "Unlock",
+    "updateAssets": "Update allowed assets", "updateProtocols": "Update protocols",
+    "setTokenAsGas": "Set gas tokens", "wrapNative": "Wrap ETH", "upgrade": "Upgrade vault",
+    "transferOwnership": "Transfer ownership", "settleOwnershipTransfer": "Ownership transferred",
+    "activateVault": "Activate vault", "activateVaultByAsset": "Activate vault",
+}
+
+
+class BittyError(Exception):
+    pass
+
+
+def bitty(*args, timeout=90):
+    try:
+        p = subprocess.run([BITTY, *args], cwd=ROOT, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise BittyError(f"bin/bitty {args[0]} timed out")
+    if p.returncode != 0:
+        err = [l for l in (p.stderr + p.stdout).splitlines() if l.strip()]
+        raise BittyError(next((l for l in err if l.startswith("Error:")), err[-1] if err else "failed"))
+    return p.stdout.strip()
+
+
+def num(s):
+    """cast prints big numbers as '123 [1.23e2]'."""
+    return int(re.sub(r"\s*\[[^\]]*\]", "", s).strip())
+
+
+def pending_words(raw):
+    """pendingChanges(), decoded by its length: the struct grew and shrank between releases.
+    Every field is static, so it is one 32-byte word each, in declaration order:
+      1.0.x  16 words  ... gasBudgetDaily, gasBudgetDailyAt, maxFeePerOp, maxFeePerOpAt
+      1.1.x  17 words  ... the same, then bridgeEnableAt
+      1.2.x  15 words  ... gasBudgetDaily, gasBudgetDailyAt, bridgeEnableAt (no per-op fee cap)
+    Returns a dict: indexes 0-13 (the part every release shares) plus max_fee / bridge_at by name."""
+    h = raw.strip()
+    h = h[2:] if h.startswith("0x") else h
+    words = [int(h[i:i + 64], 16) for i in range(0, len(h), 64)]
+    d = {}
+    for i in range(14):
+        w = words[i]
+        d[i] = "0x%040x" % w if i in (1, 3) else w
+    if len(words) in (16, 17):
+        d["max_fee"], d["max_fee_at"] = words[14], words[15]
+    if len(words) == 17:
+        d["bridge_at"] = words[16]
+    elif len(words) == 15:
+        d["bridge_at"] = words[14]
+    elif len(words) != 16:
+        raise BittyError(f"pendingChanges() returned {len(words)} words; this dashboard knows 15, 16 or 17")
+    return d
+
+
+def tuple_fields(s):
+    return [re.sub(r"\s*\[[^\]]*\]", "", f).strip() for f in s.strip().strip("()").split(",")]
+
+
+def http_json(url, timeout=60):
+    req = urllib.request.Request(url, headers={"User-Agent": "bitty-vault-ui"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.load(r)
+
+
+# ---------------------------------------------------------------------------------------------
+# Loading — every source in parallel, each into its own slot, so the screen fills as they land
+# ---------------------------------------------------------------------------------------------
+
+
+class Vault:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.data, self.errors = {}, {}
+        self.loading = False
+        self.loaded_at = None
+        env = dict(l.split("=", 1) for l in bitty("env").splitlines() if "=" in l)
+        self.network = env["NETWORK"]
+        self.address = env["VAULT_ADDRESS"]
+        if not re.fullmatch(r"0x[0-9a-fA-F]{40}", self.address):
+            raise BittyError(f"Error: no vault for {self.network}: set VAULT_ADDRESS in {self.network}/.env or pass --vault 0x…")
+        self.tx_explorer = env["TX_EXPLORER"]
+        self.cow_api = env.get("COW_API", "")
+        self.address_explorer = env["ADDRESS_EXPLORER"]
+
+    def get(self, key):
+        with self.lock:
+            return self.data.get(key)
+
+    def _put(self, key, fn):
+        try:
+            v = fn()
+            with self.lock:
+                self.data[key] = v
+                self.errors.pop(key, None)
+        except Exception as e:  # one failed source must not blank the others
+            with self.lock:
+                self.errors[key] = str(e).replace("Error: ", "")
+
+    def refresh(self, wait=False):
+        if self.loading:
+            return
+        self.loading = True
+
+        def run():
+            # Balances and positions wait on the token list inside their own task.
+            tasks = {
+                "tokens": self._tokens, "meta": self._meta, "me": self._me, "prices": self._prices,
+                "history": self._history, "value": self._value, "orders": self._orders,
+                "wallet": self._wallet, "positions": self._positions,
+            }
+            with ThreadPoolExecutor(max_workers=len(tasks)) as ex:
+                for f in [ex.submit(self._put, k, fn) for k, fn in tasks.items()]:
+                    f.result()
+            self.loaded_at = time.time()
+            self.loading = False
+
+        t = threading.Thread(target=run, daemon=True)
+        t.start()
+        if wait:
+            t.join()
+
+    def call(self, sig, *args):
+        return bitty("cast", "call", self.address, sig, *args)
+
+    def _meta(self):
+        with ThreadPoolExecutor(max_workers=6) as ex:
+            f = {
+                "version": ex.submit(self.call, "versionName()(string)"),
+                "owner": ex.submit(self.call, "owner()(address)"),
+                "lock": ex.submit(self.call, "lockLevel()(uint8)"),
+                "grant": ex.submit(self.call, "getAssetManagerSettings()(address,uint64,address,uint64,uint32,uint32)"),
+                # raw: the struct's shape depends on the vault version (see pending_words)
+                "pending": ex.submit(self.call, "pendingChanges()"),
+                "risk": ex.submit(self.call, "riskSettings()(uint64,uint64,uint64)"),
+            }
+            r = {k: v.result() for k, v in f.items()}
+        g = r["grant"].splitlines()
+        p = pending_words(r["pending"])
+        risk = [num(x) for x in r["risk"].splitlines()]
+        return {
+            "version": r["version"].strip('"'),
+            "owner": r["owner"],
+            "lock": num(r["lock"]),
+            "manager": g[0], "expires": num(g[1]), "pending_manager": g[2], "pending_at": num(g[3]),
+            "perms": num(g[4]), "pending_perms": num(g[5]),
+            "timelock": risk[0], "send_allowance": risk[1], "loss_allowance": risk[2],
+            "queued": {
+                "lock_level": int(p[0]), "new_owner": p[1], "new_owner_at": int(p[2]),
+                "timelock": (int(p[6]), int(p[7])), "send_allowance": (int(p[8]), int(p[9])),
+                "loss_allowance": (int(p[10]), int(p[11])), "gas_budget": (int(p[12]), int(p[13])),
+                "max_fee": (int(p["max_fee"]), int(p["max_fee_at"])) if "max_fee" in p else (0, 0),
+                "bridge_at": int(p.get("bridge_at", 0)),
+            },
+        }
+
+    def _me(self):
+        try:
+            return bitty("me")
+        except BittyError:
+            return None  # no key: the dashboard is read-only anyway
+
+    def _tokens(self):
+        out = {}
+        for line in bitty("tokens").splitlines():
+            sym, addr, dec = line.split(":")
+            out[sym] = (addr, int(dec))
+        return out
+
+    def _prices(self):
+        q = ",".join(self._wait("tokens"))
+        prices = http_json(f"{API}/api/prices?network={self.network}&symbols={q}").get("prices", {})
+        change = {}
+        try:  # 24h change rides on the Positions endpoint
+            for p in http_json(f"{API}/api/ethereum/vaults/position/{self.address}"
+                               f"?network={self.network}&symbols={q}").get("positions", []):
+                change[p["symbol"]] = p.get("change24h")
+        except Exception:
+            pass
+        return {"price": prices, "change": change}
+
+    def _history(self):
+        return http_json(f"{API}/api/ethereum/vaults/transfers/{self.address}?network={self.network}", timeout=90)
+
+    def _value(self):
+        return http_json(f"{API}/api/ethereum/vaults/value-history/{self.address}"
+                         f"?network={self.network}&days=7").get("data", [])
+
+    def _orders(self):
+        if not self.cow_api:
+            return []  # no CoW Swap on this network
+        orders = http_json(f"{self.cow_api}/account/{self.address}/orders?limit=200")
+        return [o for o in orders if o.get("status") == "open"]
+
+    def _wallet(self):
+        tokens = self._wait("tokens")
+        # Few at a time: the free RPCs (Robinhood's above all) rate-limit a burst.
+        with ThreadPoolExecutor(max_workers=6) as ex:
+            f = {s: ex.submit(bitty, "balance", a) for s, (a, _) in tokens.items()}
+            eth = ex.submit(bitty, "balance", "ETH")
+            out = {s: num(v.result()) / 10 ** tokens[s][1] for s, v in f.items()}
+        out["ETH"] = num(eth.result()) / 1e18
+        return out
+
+    def _positions(self):
+        tokens = self._wait("tokens")
+        held = []
+        for cat in ("lending", "staking"):
+            for line in bitty("protocols", cat, "held", timeout=180).splitlines():
+                addr, name = line.split(maxsplit=1)
+                held.append((addr, name))
+        rows = []
+        for addr, name in held:
+            for s in PROTOCOL_TOKENS.get(name, list(tokens)):
+                amt = num(bitty("position", addr, tokens[s][0])) / 10 ** tokens[s][1]
+                if amt:
+                    rows.append({"protocol": name, "symbol": s, "amount": amt})
+            ids = bitty("pending", addr).split()
+            if ids:
+                rows.append({"protocol": name, "symbol": None, "pending": ids})
+        return rows
+
+    def _wait(self, key):
+        for _ in range(600):
+            v = self.get(key)
+            if v is not None:
+                return v
+            with self.lock:
+                if key in self.errors:
+                    raise BittyError(self.errors[key])
+            time.sleep(0.1)
+        raise BittyError(f"{key} did not load")
+
+
+# ---------------------------------------------------------------------------------------------
+# Shaping the data for display
+# ---------------------------------------------------------------------------------------------
+
+
+def short(a):
+    return f"{a[:6]}…{a[-4:]}" if a and len(a) > 12 else (a or "")
+
+
+def fmt_amt(x):
+    if x == 0:
+        return "0"
+    if abs(x) >= 1000:
+        return f"{x:,.2f}"
+    if abs(x) >= 1:
+        return f"{x:,.4f}".rstrip("0").rstrip(".")
+    s = f"{x:.6f}".rstrip("0").rstrip(".")
+    return s if s not in ("0", "-0") else "<0.000001"
+
+
+def fmt_usd(x):
+    return "—" if x is None else f"${x:,.2f}"
+
+
+def fmt_price(x):
+    """A unit price: cents are not enough for a token like PEPE."""
+    if x is None or x >= 1:
+        return fmt_usd(x)
+    if x <= 0:
+        return "$0"
+    places = 3 - int(math.floor(math.log10(x)))  # four significant digits, never scientific
+    return f"${x:.{places}f}"
+
+
+def fmt_pct(x):
+    return "" if x is None else f"{x:+.2f}%"
+
+
+def until(ts, now=None):
+    d = int(ts - (now or time.time()))
+    past, d = d < 0, abs(d)
+    days, h, m = d // 86400, d % 86400 // 3600, d % 3600 // 60
+    s = f"{days}d {h}h" if days else (f"{h}h {m}m" if h else f"{m}m")
+    return f"{s} ago" if past else f"in {s}"
+
+
+def local(ts, fmt="%a %d %b %H:%M"):
+    return datetime.fromtimestamp(ts).strftime(fmt)
+
+
+def perm_names(p):
+    if p == 15:
+        return "all"
+    return " ".join(n for b, n in PERMS if p & b) or "none"
+
+
+def assets(v):
+    """Rows of everything the vault holds, valued, largest first; and the total."""
+    wallet, positions, prices = v.get("wallet"), v.get("positions") or [], v.get("prices")
+    if wallet is None:
+        return None, None
+    price = (prices or {}).get("price", {})
+    change = (prices or {}).get("change", {})
+    rows = []
+    for s, amt in wallet.items():
+        if amt:
+            ps = "WETH" if s == "ETH" else s
+            rows.append({"symbol": s, "where": "native, unwrapped" if s == "ETH" else "wallet",
+                         "amount": amt, "price": price.get(ps), "change": change.get(ps)})
+    for p in positions:
+        if p.get("symbol"):
+            rows.append({"symbol": p["symbol"], "where": p["protocol"], "amount": p["amount"],
+                         "price": price.get(p["symbol"]), "change": change.get(p["symbol"])})
+    for r in rows:
+        r["value"] = None if r["price"] is None else r["amount"] * r["price"]
+    total = sum(r["value"] or 0 for r in rows)
+    for r in rows:
+        r["share"] = (r["value"] or 0) / total * 100 if total else None
+    rows.sort(key=lambda r: -(r["value"] or 0))
+    return rows, total
+
+
+def value_change(series, hours):
+    if not series:
+        return None
+    cutoff = series[-1]["ts"] - hours * 3600
+    past = next((p["value"] for p in series if p["ts"] >= cutoff), None)
+    if not past:
+        return None
+    return (series[-1]["value"] - past) / past * 100
+
+
+def sparkline(series, width):
+    vals = [p["value"] for p in series or []]
+    if len(vals) < 2 or width < 2:
+        return ""
+    step = len(vals) / width
+    pts = [vals[min(int(i * step), len(vals) - 1)] for i in range(min(width, len(vals)))]
+    lo, hi = min(pts), max(pts)
+    bars = "▁▂▃▄▅▆▇█"
+    return "".join(bars[0 if hi == lo else int((x - lo) / (hi - lo) * 7)] for x in pts)
+
+
+def history(v):
+    d = v.get("history")
+    if d is None:
+        return None
+    meta = v.get("meta") or {}
+    roles = {meta.get("owner", "").lower(): "owner", meta.get("manager", "").lower(): "manager",
+             meta.get("pending_manager", "").lower(): "manager"}
+    roles.pop(ZERO, None)
+    roles.pop("", None)
+    actions = {k.lower(): a for k, a in (d.get("actions") or {}).items()}
+    signers = {k.lower(): s for k, s in (d.get("signers") or {}).items()}
+    txs = {}
+
+    def ts(iso):
+        return datetime.strptime(iso[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc).timestamp()
+
+    for leg in d.get("data", []):
+        h = leg["txHash"].lower()
+        txs.setdefault(h, {"hash": h, "ts": ts(leg["timestamp"]), "legs": []})["legs"].append(leg)
+    for t in d.get("txs", []):
+        txs.setdefault(t["txHash"].lower(), {"hash": t["txHash"].lower(), "ts": ts(t["timestamp"]), "legs": []})
+
+    out = []
+    for h, t in txs.items():
+        moves, fees = {}, {}
+        for l in t["legs"]:
+            cp, amt, sym = (l.get("counterparty") or "").lower(), float(l["amount"]), l["assetSymbol"]
+            if l["direction"] == "out" and cp in FEE_COLLECTORS:
+                fees[sym] = fees.get(sym, 0) + amt
+            else:
+                moves[sym] = moves.get(sym, 0) + (amt if l["direction"] == "in" else -amt)
+        acts = actions.get(h) or []
+        if acts:
+            label = ACTION_NAMES.get(acts[0]["name"]) or re.sub(r"(?<!^)([A-Z])", r" \1", acts[0]["name"]).capitalize()
+            if len(acts) > 1:
+                label += f" +{len(acts) - 1}"
+        elif any((l.get("counterparty") or "").lower() == COW_SETTLEMENT for l in t["legs"]):
+            label = "CoW order fill"
+        elif moves and all(x > 0 for x in moves.values()):
+            label = "Deposit" if any(l["category"] == "external" for l in t["legs"]) else "Received"
+        elif moves and all(x < 0 for x in moves.values()):
+            label = "Sent"
+        elif moves:
+            label = "Swap"
+        else:
+            label = "Relay fee" if fees else "Vault call"
+        signer = signers.get(h)
+        out.append({
+            "hash": h, "ts": t["ts"], "label": label,
+            "moves": "  ".join(f"{'+' if x > 0 else '−'}{fmt_amt(abs(x))} {s}" for s, x in moves.items() if x),
+            "fee": "  ".join(f"{fmt_amt(x)} {s}" for s, x in fees.items()),
+            "by": roles.get((signer or "").lower(), short(signer) if signer else ""),
+        })
+    out.sort(key=lambda r: -r["ts"])
+    return out
+
+
+def timelock_lines(v):
+    """(label, value, note) rows for the roles and every clock the vault is running."""
+    m, me = v.get("meta"), v.get("me")
+    if not m:
+        return None
+    now = time.time()
+    rows = [("Owner", short(m["owner"]), "you" if me and me.lower() == m["owner"].lower() else "")]
+    if m["manager"] != ZERO:
+        live = m["expires"] > now
+        rows.append(("Asset manager", short(m["manager"]),
+                     ("you" if me and me.lower() == m["manager"].lower() else "") +
+                     ("" if live else "  EXPIRED")))
+        rows.append(("  permissions", perm_names(m["perms"]), ""))
+        rows.append(("  expires", local(m["expires"]), until(m["expires"], now)))
+    else:
+        rows.append(("Asset manager", "none", ""))
+    if m["pending_manager"] != ZERO:
+        rows.append(("Pending manager", short(m["pending_manager"]),
+                     "you" if me and me.lower() == m["pending_manager"].lower() else ""))
+        rows.append(("  permissions", perm_names(m["pending_perms"]), ""))
+        rows.append(("  takes effect", local(m["pending_at"]), until(m["pending_at"], now)))
+    rows.append(("Lock", LOCKS.get(m["lock"], f"level {m['lock']}"), ""))
+    rows.append(("Timelock", f"{m['timelock'] // 3600}h" if m["timelock"] % 3600 == 0 else f"{m['timelock']}s", ""))
+    rows.append(("Daily send", f"${m['send_allowance']:,}", ""))
+    rows.append(("Daily trade loss", f"${m['loss_allowance']:,}", "market trading off" if not m["loss_allowance"] else ""))
+    q = m["queued"]
+    queued = []
+    if q["new_owner"] != ZERO:
+        queued.append(("New owner", short(q["new_owner"]), until(q["new_owner_at"], now)))
+    for key, label, unit in [("timelock", "Timelock →", "s"), ("send_allowance", "Daily send →", "$"),
+                             ("loss_allowance", "Daily loss →", "$"), ("gas_budget", "Gas budget →", "$"),
+                             ("max_fee", "Max fee/op →", "$")]:
+        val, at = q[key]
+        if at:
+            queued.append((label, f"${val:,}" if unit == "$" else f"{val // 3600}h", until(at, now)))
+    if q["bridge_at"]:
+        queued.append(("Bridge → on", "", until(q["bridge_at"], now)))
+    if q["lock_level"]:
+        queued.append(("Lock level →", str(q["lock_level"]), ""))
+    rows.append(("Queued changes", "none" if not queued else "", ""))
+    rows.extend(("  " + a, b, c) for a, b, c in queued)
+    return rows
+
+
+def order_lines(v):
+    orders, tokens = v.get("orders"), v.get("tokens") or {}
+    if orders is None:
+        return None
+    by_addr = {a.lower(): (s, d) for s, (a, d) in tokens.items()}
+    out = []
+    for o in orders:
+        ss, sd = by_addr.get(o["sellToken"].lower(), (short(o["sellToken"]), 18))
+        bs, bd = by_addr.get(o["buyToken"].lower(), (short(o["buyToken"]), 18))
+        kind = "TWAP part" if "environment" in (o.get("fullAppData") or "") else "limit"
+        out.append(f"{kind:<9} {o['kind']:<4} {fmt_amt(int(o['sellAmount']) / 10 ** sd)} {ss} → "
+                   f"{fmt_amt(int(o['buyAmount']) / 10 ** bd)} {bs}  until {local(o['validTo'], '%d %b %H:%M')}")
+    return out
+
+
+# ---------------------------------------------------------------------------------------------
+# Plain-text snapshot
+# ---------------------------------------------------------------------------------------------
+
+
+def snapshot(v):
+    v.refresh(wait=True)
+    m = v.get("meta") or {}
+    rows, total = assets(v)
+    series = v.get("value") or []
+    print(f"BittyVault {v.address} · {v.network} · {m.get('version', '?')} · "
+          f"{LOCKS.get(m.get('lock'), '?')}")
+    if total is not None:
+        print(f"Total value  {fmt_usd(total)}   24h {fmt_pct(value_change(series, 24)) or '—'}   "
+              f"7d {fmt_pct(value_change(series, 24 * 7)) or '—'}   {sparkline(series, 28)}")
+    print("\nAssets")
+    for r in rows or []:
+        print(f"  {r['symbol']:<5} {r['where']:<18} {fmt_amt(r['amount']):>14}  @ {fmt_price(r['price']):>12}"
+              f"  = {fmt_usd(r['value']):>12}  {fmt_pct(r['change']):>7}  {r['share'] or 0:5.1f}%")
+    for p in v.get("positions") or []:
+        if p.get("pending"):
+            print(f"  {p['protocol']}: pending withdrawals {', '.join(p['pending'])}")
+    print("\nRoles & timelocks")
+    for a, b, c in timelock_lines(v) or []:
+        print(f"  {a:<18} {b:<22} {c}")
+    print("\nOpen orders")
+    for line in order_lines(v) or ["none" if v.cow_api else f"CoW Swap does not run on {v.network}"]:
+        print("  " + line)
+    print("\nHistory (latest 15)")
+    for h in (history(v) or [])[:15]:
+        print(f"  {local(h['ts'], '%d %b %H:%M')}  {h['label']:<22} {h['moves']:<36} {h['by']:<8} "
+              f"{('fee ' + h['fee']) if h['fee'] else ''}")
+    for k, e in v.errors.items():
+        print(f"\n! {k}: {e}", file=sys.stderr)
+
+
+# ---------------------------------------------------------------------------------------------
+# Full-screen dashboard
+# ---------------------------------------------------------------------------------------------
+
+
+class Screen:
+    def __init__(self, scr, v):
+        self.scr, self.v = scr, v
+        self.sel, self.top = 0, 0
+        self.hist = []
+        curses.curs_set(0)
+        curses.use_default_colors()
+        for i, c in enumerate([curses.COLOR_GREEN, curses.COLOR_RED, curses.COLOR_YELLOW, curses.COLOR_CYAN], 1):
+            curses.init_pair(i, c, -1)
+        self.GREEN, self.RED, self.YELLOW, self.CYAN = (curses.color_pair(i) for i in range(1, 5))
+        scr.timeout(500)
+
+    def put(self, y, x, s, attr=0):
+        h, w = self.scr.getmaxyx()
+        if 0 <= y < h and x < w:
+            try:
+                self.scr.addnstr(y, x, s, w - x - 1, attr)
+            except curses.error:
+                pass
+
+    def section(self, y, x, title, width):
+        self.put(y, x, f"{title} " + "─" * max(0, width - len(title) - 1), curses.A_BOLD)
+
+    def loading_or_error(self, y, x, key):
+        err = self.v.errors.get(key)
+        self.put(y, x, f"! {err}" if err else "loading…", self.RED if err else curses.A_DIM)
+
+    def draw(self):
+        v, scr = self.v, self.scr
+        scr.erase()
+        h, w = scr.getmaxyx()
+        m = v.get("meta") or {}
+        lock = m.get("lock")
+        status = "" if v.loaded_at is None else f"updated {local(v.loaded_at, '%H:%M:%S')}"
+        if v.loading:
+            status = "refreshing…"
+        bar = f" BittyVault  {short(v.address)}  {v.network}  {m.get('version', '')}"
+        keys = f"{status}  r refresh  ↑↓ history  ⏎ open tx  q quit "
+        self.put(0, 0, bar.ljust(w), curses.A_REVERSE)
+        self.put(0, max(len(bar) + 2, w - len(keys) - 1), keys, curses.A_REVERSE)
+        if lock is not None:
+            self.put(0, len(bar) + 2, f"● {LOCKS.get(lock, lock)}",
+                     curses.A_REVERSE | (self.GREEN if lock == 0 else self.RED))
+
+        # Total value and the 7-day line.
+        rows, total = assets(v)
+        series = v.get("value") or []
+        y = 2
+        if total is None:
+            self.put(y, 2, "Total value  ", curses.A_BOLD)
+            self.loading_or_error(y, 15, "wallet")
+        else:
+            self.put(y, 2, "Total value  ", curses.A_BOLD)
+            self.put(y, 15, fmt_usd(total), curses.A_BOLD | self.CYAN)
+            x = 17 + len(fmt_usd(total))
+            for label, hours in (("24h", 24), ("7d", 168)):
+                c = value_change(series, hours)
+                self.put(y, x, f"{label} ", curses.A_DIM)
+                self.put(y, x + len(label) + 1, fmt_pct(c) or "—",
+                         self.GREEN if (c or 0) > 0 else self.RED if (c or 0) < 0 else 0)
+                x += len(label) + 10
+            self.put(y, x + 1, sparkline(series, max(0, min(48, w - x - 4))), self.CYAN)
+
+        # Assets (left) and roles & timelocks (right), side by side when wide enough.
+        # The assets table is 85 columns; the timelocks need about 50 beside it.
+        wide = w >= 140
+        lw = 86 if wide else w - 2
+        rx = lw + 4
+        y = 4
+        self.section(y, 2, "Assets", lw - 2)
+        self.put(y + 1, 2, f"{'Asset':<6}{'Where':<18}{'Amount':>16}{'Price':>13}{'Value':>14}{'24h':>9}{'Share':>7}",
+                 curses.A_DIM)
+        ay = y + 2
+        if rows is None:
+            self.loading_or_error(ay, 2, "wallet")
+            ay += 1
+        for r in rows or []:
+            self.put(ay, 2, f"{r['symbol']:<6}{r['where']:<18}{fmt_amt(r['amount']):>16}{fmt_price(r['price']):>13}"
+                            f"{fmt_usd(r['value']):>14}")
+            c = r["change"]
+            self.put(ay, 69, f"{fmt_pct(c):>9}", self.GREEN if (c or 0) > 0 else self.RED if (c or 0) < 0 else 0)
+            self.put(ay, 78, f"{r['share'] or 0:6.1f}%", curses.A_DIM)
+            ay += 1
+        if rows == []:
+            self.put(ay, 2, "empty", curses.A_DIM)
+            ay += 1
+        if v.get("positions") is None:
+            self.put(ay, 2, "protocol positions: ", curses.A_DIM)
+            self.loading_or_error(ay, 22, "positions")
+            ay += 1
+        for p in v.get("positions") or []:
+            if p.get("pending"):
+                self.put(ay, 2, f"{p['protocol']}: pending withdrawals {', '.join(p['pending'])}", self.YELLOW)
+                ay += 1
+
+        ay += 1
+        self.section(ay, 2, "Open orders", lw - 2)
+        ay += 1
+        orders = order_lines(v)
+        if orders is None:
+            self.loading_or_error(ay, 2, "orders")
+            ay += 1
+        for line in orders or ["none" if v.cow_api else f"CoW Swap does not run on {v.network}"]:
+            self.put(ay, 2, line, curses.A_DIM if not orders else 0)
+            ay += 1
+
+        ty = y if wide else ay + 1
+        tx = rx if wide else 2
+        tw = (w - rx - 2) if wide else w - 4
+        self.section(ty, tx, "Roles & timelocks", tw)
+        ty += 1
+        tl = timelock_lines(v)
+        if tl is None:
+            self.loading_or_error(ty, tx, "meta")
+            ty += 1
+        for a, b, c in tl or []:
+            attr = self.YELLOW if c.startswith("in ") else self.RED if "EXPIRED" in c or c.endswith("ago") else curses.A_DIM
+            self.put(ty, tx, f"{a:<18}", curses.A_DIM if a.startswith("  ") else 0)
+            self.put(ty, tx + 18, f"{b:<15}")
+            self.put(ty, tx + 34, c, attr)
+            ty += 1
+
+        # History fills the rest.
+        hy = max(ay, ty if wide else ty) + 1
+        self.section(hy, 2, "History", w - 4)
+        self.hist = history(v) or []
+        space = h - hy - 2
+        if not self.hist:
+            if v.get("history") is None:
+                self.loading_or_error(hy + 1, 2, "history")
+            else:
+                self.put(hy + 1, 2, "no transactions yet", curses.A_DIM)
+            return
+        self.sel = min(self.sel, len(self.hist) - 1)
+        if self.sel < self.top:
+            self.top = self.sel
+        if self.sel >= self.top + space:
+            self.top = self.sel - space + 1
+        for i, r in enumerate(self.hist[self.top:self.top + space]):
+            yy = hy + 1 + i
+            on = self.top + i == self.sel
+            base = curses.A_REVERSE if on else 0
+            self.put(yy, 2, f"{local(r['ts'], '%d %b %H:%M'):<14}{r['label']:<24}".ljust(38), base)
+            self.put(yy, 40, f"{r['moves']:<42}", base | (self.GREEN if r["moves"].startswith("+") and "−" not in r["moves"] else 0))
+            self.put(yy, 82, f"{r['by']:<9}", base | curses.A_DIM)
+            self.put(yy, 91, f"fee {r['fee']}" if r["fee"] else "", base | curses.A_DIM)
+        if len(self.hist) > space:
+            self.put(h - 1, 2, f"{self.sel + 1}/{len(self.hist)}", curses.A_DIM)
+
+    def open_selected(self):
+        if self.hist:
+            url = self.v.tx_explorer + self.hist[self.sel]["hash"]
+            opener = "open" if sys.platform == "darwin" else "xdg-open"
+            subprocess.Popen([opener, url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def run(self):
+        self.v.refresh()
+        while True:
+            self.draw()
+            k = self.scr.getch()
+            if k in (ord("q"), 27):
+                return
+            if k == ord("r"):
+                self.v.refresh()
+            elif k in (curses.KEY_DOWN, ord("j")):
+                self.sel = min(self.sel + 1, max(0, len(self.hist) - 1))
+            elif k in (curses.KEY_UP, ord("k")):
+                self.sel = max(self.sel - 1, 0)
+            elif k in (10, 13, curses.KEY_ENTER):
+                self.open_selected()
+            if self.v.loaded_at and time.time() - self.v.loaded_at > 60:
+                self.v.refresh()
+
+
+def main():
+    args = sys.argv[1:]
+    for flag, var in (("--network", "BITTY_NETWORK"), ("--vault", "BITTY_VAULT")):
+        if flag in args:
+            i = args.index(flag)
+            if i + 1 >= len(args):
+                sys.exit("usage: bin/bitty ui [--network sepolia|mainnet|base|arbitrum|robinhood] [--vault 0x…] [--once]")
+            os.environ[var] = args[i + 1]
+    try:
+        v = Vault()
+    except BittyError as e:
+        sys.exit(str(e))
+    if "--once" in sys.argv or not sys.stdout.isatty():
+        snapshot(v)
+    else:
+        curses.wrapper(lambda scr: Screen(scr, v).run())
+
+
+if __name__ == "__main__":
+    main()

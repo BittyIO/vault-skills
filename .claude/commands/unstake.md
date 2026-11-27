@@ -59,6 +59,8 @@ Unstake
   Vault    : <vault>
   Asset    : <amount or "all"> <symbol>
   From     : <name> (<protocol>), position <position, human>
+  Yield fee: <bin/bitty yield-fee <protocol> <address>, human> <symbol> (5% of earnings; 0 → omit).
+             Lido takes it out of the ETH when the request is claimed.
   Settles  : <"now" for Sky | "two-step — claim with /claim-withdrawals after Lido finalises" for Lido>
 ```
 

@@ -6,8 +6,9 @@
 # rather than a markdown table because every command a skill runs starts in a fresh shell: a value
 # only reaches it by being computed there.
 #
-# Serves the ASSET MANAGER of BittyVault 1.0.7 vaults (abi/vault-1.0.7.json), with CoW adapter 1.0.4
-# clones (abi/cow-1.0.4.json). The owner key never belongs here: the preflight refuses it.
+# Serves the ASSET MANAGER of BittyVault vaults from 1.0.7 on (abi/vault-1.2.1.json, the live release;
+# the asset manager's calls are the same since 1.0.7), with CoW adapter 1.0.4 clones (abi/cow-1.0.4.json).
+# The owner key never belongs here: the preflight refuses it.
 #
 # Usage: bin/bitty <command> [args]   — run `bin/bitty help` for the list.
 set -euo pipefail
@@ -25,14 +26,15 @@ load_env() {
   set -a
   # shellcheck disable=SC1091
   [ -f "$ROOT/.env" ] && . "$ROOT/.env"
-  NETWORK="${NETWORK:-}"
-  [ -n "$NETWORK" ] || { set +a; die "NETWORK is not set in .env (sepolia or mainnet)"; }
+  # BITTY_NETWORK / BITTY_VAULT override the files for one run (bin/bitty ui --network/--vault).
+  NETWORK="${BITTY_NETWORK:-${NETWORK:-}}"
+  [ -n "$NETWORK" ] || { set +a; die "NETWORK is not set in .env (sepolia, mainnet, base, arbitrum or robinhood)"; }
   # shellcheck disable=SC1090
   [ -f "$ROOT/$NETWORK/.env" ] && . "$ROOT/$NETWORK/.env"
   set +a
   # A blank VAULT_ADDRESS in the files leaves one set in the environment standing.
   VAULT_ADDRESS="$(tr -d '[:space:]' <<<"${VAULT_ADDRESS:-}")"
-  VAULT_ADDRESS="${VAULT_ADDRESS:-$preset}"
+  VAULT_ADDRESS="${BITTY_VAULT:-${VAULT_ADDRESS:-$preset}}"
 
   # Same on every network: one CREATE2 address per contract.
   GUARD=0x000000000F5fcD35885BfE4c700042cE7cb39554
@@ -51,6 +53,7 @@ load_env() {
       COW_EXPLORER=https://explorer.cow.fi/sepolia/orders/
       TX_EXPLORER=https://sepolia.etherscan.io/tx/
       RPC_PUBLIC=https://ethereum-sepolia-rpc.publicnode.com
+      ALCHEMY_HOST=eth-sepolia
       TOKENS="WETH:0x7b79995e5f793A07Bc00c21412e50Ecae098E7f9:18
 WBTC:0x29f2D40B0605204364af54EC677bD022dA425d03:8
 USDC:0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238:6
@@ -62,19 +65,83 @@ USDT:0xaA8E23Fb1079EA71e0a56F48a2aA51851D8433D0:6"
       COW_EXPLORER=https://explorer.cow.fi/orders/
       TX_EXPLORER=https://etherscan.io/tx/
       RPC_PUBLIC=https://ethereum-rpc.publicnode.com
+      ALCHEMY_HOST=eth-mainnet
       TOKENS="WETH:0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2:18
 WBTC:0x2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599:8
 USDC:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48:6
 USDT:0xdAC17F958D2ee523a2206206994597C13D831ec7:6"
       ;;
-    *) die "unsupported NETWORK=$NETWORK (sepolia or mainnet)" ;;
+    base)
+      CHAIN_ID=8453
+      COW_API=https://api.cow.fi/base/api/v1
+      COW_EXPLORER=https://explorer.cow.fi/base/orders/
+      TX_EXPLORER=https://basescan.org/tx/
+      RPC_PUBLIC=https://base-rpc.publicnode.com
+      ALCHEMY_HOST=base-mainnet
+      TOKENS="WETH:0x4200000000000000000000000000000000000006:18
+cbBTC:0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf:8
+NVDA:0xb20000000000000000000078ee7ce2fe4908108c:8
+META:0xb2000000000000000000008bc8786b856e61707c:8
+GOOGL:0xb2000000000000000000002d0ba3164cc74f58b7:8
+MSTR:0xb2000000000000000000004884b426556b92883d:8
+AAPL:0xb200000000000000000000c2e324d24d7eecd1fb:8
+TSLA:0xb2000000000000000000001e800a7f5189430cd0:8
+AMZN:0xb200000000000000000000d9192b6b456483c2e8:8
+PLTR:0xb2000000000000000000007d16372840df4dabbe:8
+SPCX:0xb2000000000000000000007b9fcbd005511acbd5:8
+MSFT:0xb200000000000000000000ab99cfa739e253872b:8
+USDC:0x833589fcd6edb6e08f4c7c32d4f71b54bda02913:6
+USDT:0xfde4c96c8593536e31f229ea8f37b2ada2699bb2:6
+sUSDS:0x5875eee11cf8398102fdad704c9e96607675467a:18"
+      ;;
+    arbitrum)
+      CHAIN_ID=42161
+      COW_API=https://api.cow.fi/arbitrum_one/api/v1
+      COW_EXPLORER=https://explorer.cow.fi/arb1/orders/
+      TX_EXPLORER=https://arbiscan.io/tx/
+      RPC_PUBLIC=https://arb1.arbitrum.io/rpc
+      ALCHEMY_HOST=arb-mainnet
+      TOKENS="WETH:0x82af49447d8a07e3bd95bd0d56f35241523fbab1:18
+WBTC:0x2f2a2543b76a4166549f7aab2e75bef0aefc5b0f:8
+PEPE:0x25d887ce7a35172c62febfd67a1856f20faebb00:18
+USDC:0xaf88d065e77c8cc2239327c5edb3a432268e5831:6
+USDT:0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9:6"
+      ;;
+    robinhood)
+      CHAIN_ID=4663
+      COW_API=
+      COW_EXPLORER=
+      TX_EXPLORER=https://robinhoodchain.blockscout.com/tx/
+      RPC_PUBLIC=https://rpc.mainnet.chain.robinhood.com
+      ALCHEMY_HOST=
+      TOKENS="WETH:0x0bd7d308f8e1639fab988df18a8011f41eacad73:18
+SPY:0x117cc2133c37b721f49de2a7a74833232b3b4c0c:18
+NVDA:0xd0601ce157db5bdc3162bbac2a2c8af5320d9eec:18
+GLD:0xc9a981fee1f9dec688bb123ccdecc63d0debfc4e:18
+SPCX:0x4a0e65a3eccec6dbe60ae065f2e7bb85fae35eea:18
+META:0xc0d6457c16cc70d6790dd43521c899c87ce02f35:18
+GOOGL:0x2e0847e8910a9732eb3fb1bb4b70a580adad4fe3:18
+AAPL:0xaf3d76f1834a1d425780943c99ea8a608f8a93f9:18
+HIMS:0xccee82fe024c36fa15e1005ede3e9e4787e23d09:18
+MSTR:0xec262a75e413fafd0df80480274532c79d42da09:18
+TSLA:0x322f0929c4625ed5bad873c95208d54e1c003b2d:18
+MSFT:0xe93237c50d904957cf27e7b1133b510c669c2e74:18
+AMZN:0x12f190a9f9d7d37a250758b26824b97ce941bf54:18
+cbBTC:0xcec185eb182c47d1ba1efc84e6959e18cd620be4:8
+UNI:0xf177d86a28b520e3e396e4f3b96cd8e72d7dabd8:18
+CRCL:0xdf0992e440dd0be65bd8439b609d6d4366bf1cb5:18
+COST:0x4ea005168d7f09a7a0ba9d1def21a479950e44c2:18
+INTC:0xc72b96e0e48ecd4dc75e1e45396e26300bc39681:18
+USDG:0x5fc5360d0400a0fd4f2af552add042d716f1d168:6"
+      ;;
+    *) die "unsupported NETWORK=$NETWORK (sepolia, mainnet, base, arbitrum or robinhood)" ;;
   esac
 
   # RPC_URL wins when set (your own node, or a local fork for testing), then Alchemy, then public.
   if [ -n "${RPC_URL:-}" ]; then
     RPC="$RPC_URL"
-  elif [ -n "${ALCHEMY_KEY:-}" ]; then
-    RPC="https://eth-$NETWORK.g.alchemy.com/v2/$ALCHEMY_KEY"
+  elif [ -n "${ALCHEMY_KEY:-}" ] && [ -n "$ALCHEMY_HOST" ]; then
+    RPC="https://$ALCHEMY_HOST.g.alchemy.com/v2/$ALCHEMY_KEY"
   else
     RPC="$RPC_PUBLIC"
   fi
@@ -141,10 +208,10 @@ token() {
     echo "$q $dec $sym"
     return
   fi
-  local up
-  up=$(tr '[:lower:]' '[:upper:]' <<<"$q")
+  local want
+  want=$(lc "$q")
   while IFS=: read -r sym addr dec; do
-    if [ "$sym" = "$up" ]; then echo "$addr $dec $sym"; return; fi
+    if [ "$(lc "$sym")" = "$want" ]; then echo "$addr $dec $sym"; return; fi
   done <<<"$TOKENS"
   die "unknown token '$q' on $NETWORK — pass its 0x address instead"
 }
@@ -183,7 +250,7 @@ role() {
 }
 
 # preflight <permission bit, 0 for none> — is this key the vault's live asset manager, holding the
-# permission, on an unlocked 1.0.7 vault? A lock leaves the grant dormant: nothing works while locked.
+# permission, on an unlocked vault of 1.0.7 or later? A lock leaves the grant dormant: nothing works while locked.
 preflight() {
   local need="${1:-0}"
   need_vault
@@ -253,6 +320,8 @@ lineage_name() {
     0x2503d2a2da7819056508f18e01b36c369ce5d6e994d2c4828392fcd60972dffc) echo "Sky" ;;
     0x05cc82f6bff8938b50ed25b8ebf27fd4bf8a1861bf02e2e27b2ef18c6c30b6b7) echo "Uniswap" ;;
     0x13760db3e710dc1906387c725ccdffc5cdba63bc5ee4ee33aba010ddd0b1d86c) echo "CoW" ;;
+    0x91754011fca3d2a1c02f98045e559ce59c002e8f12ecfde1c60ce717ce7f8de7) echo "PancakeSwap" ;;
+    0xdf5eb284f6bbe0eb5b17289fa2f5fed641596ad93ef0f97d79f479121623c99e) echo "Across" ;;
     *) echo "unknown" ;;
   esac
 }
@@ -511,7 +580,7 @@ shift || true
 case "$cmd" in
   help)
     cat <<'EOF'
-bin/bitty — shared plumbing for the BittyVault skills (1.0.7 vaults).
+bin/bitty — shared plumbing for the BittyVault skills (vaults 1.0.7 and later).
 
   env                                   network, vault, RPC host and contract addresses
   preflight <perm>                      check the key is the live asset manager (perm: 0,1,2,4,8)
@@ -520,12 +589,15 @@ bin/bitty — shared plumbing for the BittyVault skills (1.0.7 vaults).
   cast <args…>                          cast on this network's RPC (the key never printed)
   cow-latest                            the newest CoW adapter, for a new vault's updateProtocols
   token <SYMBOL|0x…>                    "<address> <decimals> <symbol>"
+  tokens                                every known token of the network, "SYMBOL:address:decimals"
   raw <amount> <decimals>               human amount → integer units
   human <raw> <decimals>                integer units → human amount
   balance <token address|ETH>           the vault's wallet balance of a token, or native ETH (raw)
   protocols <category> [open|held]      staking | lending | trade | intent → "<address> <name>"
   position <protocol> <token>           the vault's balance in a yield protocol (raw)
   pending <protocol>                    pending withdrawal ids in a yield protocol
+  yield-fee <protocol> <token>          the yield fee the vault's position owes now (raw; 0 before
+                                        adapter 1.1.0), paid at the next withdrawal
   route <in> <out> <amountRaw> [bps]    exact-in swap route from the Bitty API (JSON)
   call <signature> [args…]              read from the vault (cast call on VAULT_ADDRESS)
   send <signature> [args…]              send a vault call from the asset manager's key
@@ -540,6 +612,8 @@ bin/bitty — shared plumbing for the BittyVault skills (1.0.7 vaults).
   twap-uids <appData>                   every part's order UID for one TWAP schedule
   cancel <uid…>                         invalidate CoW orders on chain (cancelIntentOrders)
   twap-stop <appData>                   stop the Bitty API posting a schedule's later parts
+  ui [--network N] [--vault 0x…] [--once]
+                                        read-only dashboard: value, assets, timelocks, history
 EOF
     ;;
 
@@ -556,6 +630,7 @@ EOF
     echo "TX_EXPLORER=$TX_EXPLORER"
     echo "ADDRESS_EXPLORER=${TX_EXPLORER%tx/}address/"
     echo "COW_EXPLORER=$COW_EXPLORER"
+    echo "COW_API=$COW_API"
     ;;
 
   preflight) load_env; preflight "$@" ;;
@@ -565,6 +640,7 @@ EOF
   cow-latest) load_env; latest_cow ;;
 
   token) load_env; token "${1:?usage: token <SYMBOL|0x…>}" ;;
+  tokens) load_env; echo "$TOKENS" ;;
   raw) to_raw "${1:?usage: raw <amount> <decimals>}" "${2:?decimals}" ;;
   human) to_human "${1:?usage: human <raw> <decimals>}" "${2:?decimals}" ;;
 
@@ -591,6 +667,17 @@ EOF
     cast call "$VAULT_ADDRESS" "getPendingWithdrawalIds(address)(uint256[])" "${1:?usage: pending <protocol>}" |
       tr -d '[] ' | tr ',' '\n' | grep -E '^[0-9]+' | awk '{print $1}' || true
     ;;
+
+  yield-fee)
+    # Bitty's 5% of what the position earned, kept by the vault's clone of the adapter (1.1.0 and
+    # later); an older clone, or none, owes nothing.
+    load_env; need_vault
+    clone=$(cast call "$VAULT_ADDRESS" "getClone(address)(address)" "${1:?usage: yield-fee <protocol> <token>}")
+    if [ "$clone" = "$ZERO" ]; then echo 0; exit 0; fi
+    cast call "$clone" "feeOwed(address)(uint256)" "${2:?token}" 2>/dev/null | first || echo 0
+    ;;
+
+  ui) exec python3 "$ROOT/bin/vault-ui" "$@" ;;
 
   route)
     load_env
@@ -665,6 +752,7 @@ PY
 
   orders)
     load_env; need_vault
+    [ -n "$COW_API" ] || die "CoW Swap does not run on $NETWORK"
     ORDERS="$(curl -s "$COW_API/account/$VAULT_ADDRESS/orders?limit=1000")" python3 -c '
 import json, os, time
 try:

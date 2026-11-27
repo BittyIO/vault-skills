@@ -1,14 +1,22 @@
 # BittyVault Claude Code Skills
 
 Claude Code slash commands for the **asset manager** of a [BittyVault](https://github.com/bittyIO/vault)
-**1.0.7** vault — lend, stake, swap and place CoW limit / TWAP orders — from the Claude Code CLI.
+vault (**1.0.7 or later**; the live release is **1.2.1**) — lend, stake, swap and place CoW limit /
+TWAP orders — from the Claude Code CLI.
 
 Everything owner-side — activating the vault, appointing the asset manager, allow lists, risk
 settings, locks, sends, upgrades — lives in the Bitty web and mobile apps, where the owner signs with
 their own wallet. **The owner key never touches this CLI:** the skills refuse it.
 
-> **1.0.7 vaults.** An older vault is refused; the owner upgrades it in the Bitty app. CoW orders also
-> need the vault's CoW clone on adapter 1.0.4 or later.
+> **Vaults 1.0.7 and later.** What an asset manager can call is the same from 1.0.7 to 1.2.1 (the
+> releases since added owner-only bridging); an older vault is refused, and the owner upgrades it in
+> the Bitty app. CoW orders also need the vault's CoW clone on adapter 1.0.4 or later.
+>
+> **Yield fee.** From adapter 1.1.0, Bitty takes 5% of what the position *earned* (never of what was
+> put in), paid out of the position when the vault withdraws. `bin/bitty position` already shows the
+> position less that fee — what the vault can take out. A partial withdrawal owing less than the
+> minimum (100 of a stablecoin, 0.1 of anything else) leaves the fee owed and takes only principal; a
+> full withdrawal, or one reaching into the earnings, pays it.
 
 ## Prerequisites
 
@@ -85,6 +93,13 @@ their own wallet (or do in the Bitty app).
 | `/cancel-intent-order` | `/cancel-intent-order [uid …]` | `INTENT` | Cancel CoW orders on chain |
 | `/cancel-twap` | `/cancel-twap [app_data]` | `INTENT` | Cancel every part of a TWAP |
 
+**Dashboard:** `bin/bitty ui` opens a read-only terminal view of the vault: total value with a
+7-day line, every asset with price, value and share, the owner, asset manager and every pending
+timelock with a countdown, open CoW orders, and the operation history (↑/↓ to move, enter opens
+the transaction). `bin/bitty ui --once` prints the same as plain text. It needs no key.
+`--network sepolia|mainnet|base|arbitrum|robinhood` and `--vault 0x…` look at another network or
+vault than `.env` names.
+
 How the pieces fit:
 - **Protocols are read from the guard on chain** — nothing in this repo lists adapter addresses.
 - **Swaps** take a route the Bitty API builds (`/api/ethereum/trade/route`); the vault holds the
@@ -97,7 +112,7 @@ How the pieces fit:
   slot opens. Cancelling invalidates every part's UID on chain.
 - **`bin/bitty`** is the shared helper the skills call: network constants, the preflight, protocol
   discovery, units, and the CoW order hashing and signing. `bin/bitty help` lists it.
-- **`abi/`** holds the ABIs the skills are written against: `vault-1.0.7.json` (vault and DeFi facet)
+- **`abi/`** holds the ABIs the skills are written against: `vault-1.2.1.json` (vault and DeFi facet)
   and `cow-1.0.4.json` (the CoW adapter).
 
 ## Contract addresses

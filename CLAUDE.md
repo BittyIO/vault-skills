@@ -1,7 +1,7 @@
 # BittyVault Skills
 
-Slash commands for the **asset manager** of a BittyVault **1.0.7** vault. The preflight refuses an
-older vault, a key that is not the vault's live asset manager, and — always — the owner's key.
+Slash commands for the **asset manager** of a BittyVault, **1.0.7 or later** (live: 1.2.1; the asset
+manager's calls are unchanged across them). The preflight refuses an older vault, a key that is not the vault's live asset manager, and — always — the owner's key.
 
 ## Network selection — ask once at the start of every session
 
@@ -60,4 +60,14 @@ While the vault is locked the grant is dormant and every skill but `/vault-balan
 Everything owner-side (activation, appointing the manager, allow lists, risk settings, locks,
 sends, upgrades) is the owner's, in the Bitty app. The owner key never touches this CLI.
 
-The contracts behind every call are in `abi/vault-1.0.7.json` and `abi/cow-1.0.4.json`.
+The contracts behind every call are in `abi/vault-1.2.1.json` and `abi/cow-1.0.4.json`.
+
+Bridging (`bridge`, `bridgeTo`, cross-chain payees) arrived in 1.1.0–1.2.1 and is **owner-only**: no
+skill offers it, even when asked — the owner bridges in the Bitty app.
+
+**Yield fee.** From adapter 1.1.0, Bitty takes 5% of what the position *earned* (never of what was
+put in), paid out of the position when the vault withdraws. `bin/bitty position` already shows the
+position less that fee — what the vault can take out. A partial withdrawal owing less than the
+minimum (100 of a stablecoin, 0.1 of anything else) leaves the fee owed and takes only principal; a
+full withdrawal, or one reaching into the earnings, pays it.
+Before a `/withdraw` or `/unstake`, show the fee owed (`bin/bitty yield-fee <protocol> <token>`).
