@@ -28,7 +28,7 @@ load_env() {
   [ -f "$ROOT/.env" ] && . "$ROOT/.env"
   # BITTY_NETWORK / BITTY_VAULT override the files for one run (bin/bitty ui --network/--vault).
   NETWORK="${BITTY_NETWORK:-${NETWORK:-}}"
-  [ -n "$NETWORK" ] || { set +a; die "NETWORK is not set in .env (sepolia, mainnet, base, arbitrum or robinhood)"; }
+  [ -n "$NETWORK" ] || { set +a; die "NETWORK is not set in .env (sepolia, mainnet, base, arbitrum, bsc or robinhood)"; }
   # shellcheck disable=SC1090
   [ -f "$ROOT/$NETWORK/.env" ] && . "$ROOT/$NETWORK/.env"
   set +a
@@ -45,6 +45,9 @@ load_env() {
   BITTY_VERSION=v2
   VAULT_MIN_VERSION=1000007
   COW_MIN_VERSION=1000004
+  # The chain's native coin and the token the vault wraps it into. ETH everywhere but BSC.
+  NATIVE=ETH
+  WRAPPED_NATIVE=WETH
 
   case "$NETWORK" in
     sepolia)
@@ -107,6 +110,22 @@ PEPE:0x25d887ce7a35172c62febfd67a1856f20faebb00:18
 USDC:0xaf88d065e77c8cc2239327c5edb3a432268e5831:6
 USDT:0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9:6"
       ;;
+    bsc)
+      CHAIN_ID=56
+      NATIVE=BNB
+      WRAPPED_NATIVE=WBNB
+      COW_API=https://api.cow.fi/bnb/api/v1
+      COW_EXPLORER=https://explorer.cow.fi/bnb/orders/
+      TX_EXPLORER=https://bscscan.com/tx/
+      RPC_PUBLIC=https://bsc-rpc.publicnode.com
+      ALCHEMY_HOST=bnb-mainnet
+      # Every one is 18 decimals on BSC, USDT and USDC included. ETH is Binance-Peg ETH.
+      TOKENS="WBNB:0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c:18
+BTCB:0x7130d2A12B9BCbFAe4f2634d864A1Ee1Ce3Ead9c:18
+ETH:0x2170Ed0880ac9A755fd29B2688956BD959F933F8:18
+USDT:0x55d398326f99059fF775485246999027B3197955:18
+USDC:0x8AC76a51cc950d9822D68b83fE1Ad97B32Cd580d:18"
+      ;;
     robinhood)
       CHAIN_ID=4663
       COW_API=
@@ -134,7 +153,7 @@ COST:0x4ea005168d7f09a7a0ba9d1def21a479950e44c2:18
 INTC:0xc72b96e0e48ecd4dc75e1e45396e26300bc39681:18
 USDG:0x5fc5360d0400a0fd4f2af552add042d716f1d168:6"
       ;;
-    *) die "unsupported NETWORK=$NETWORK (sepolia, mainnet, base, arbitrum or robinhood)" ;;
+    *) die "unsupported NETWORK=$NETWORK (sepolia, mainnet, base, arbitrum, bsc or robinhood)" ;;
   esac
 
   # RPC_URL wins when set (your own node, or a local fork for testing), then Alchemy, then public.
@@ -592,7 +611,8 @@ bin/bitty — shared plumbing for the BittyVault skills (vaults 1.0.7 and later)
   tokens                                every known token of the network, "SYMBOL:address:decimals"
   raw <amount> <decimals>               human amount → integer units
   human <raw> <decimals>                integer units → human amount
-  balance <token address|ETH>           the vault's wallet balance of a token, or native ETH (raw)
+  balance <token address|native>        the vault's wallet balance of a token, or of the native
+                                        coin (raw) — "native", or its symbol: ETH, BNB on BSC
   protocols <category> [open|held]      staking | lending | trade | intent → "<address> <name>"
   position <protocol> <token>           the vault's balance in a yield protocol (raw)
   pending <protocol>                    pending withdrawal ids in a yield protocol
@@ -631,6 +651,8 @@ EOF
     echo "ADDRESS_EXPLORER=${TX_EXPLORER%tx/}address/"
     echo "COW_EXPLORER=$COW_EXPLORER"
     echo "COW_API=$COW_API"
+    echo "NATIVE=$NATIVE"
+    echo "WRAPPED_NATIVE=$WRAPPED_NATIVE"
     ;;
 
   preflight) load_env; preflight "$@" ;;
@@ -646,7 +668,10 @@ EOF
 
   balance)
     load_env; need_vault
-    if [ "$(lc "${1:?usage: balance <token address|ETH>}")" = "eth" ]; then
+    # "native" or the chain's coin (BNB on BSC); "ETH" is the native coin only where ETH is native,
+    # since on BSC "ETH" is a token (Binance-Peg ETH) and resolves through `token`.
+    q="$(lc "${1:?usage: balance <token address|native>}")"
+    if [ "$q" = native ] || [ "$q" = "$(lc "$NATIVE")" ]; then
       cast balance "$VAULT_ADDRESS"
     else
       cast call "$1" "balanceOf(address)(uint256)" "$VAULT_ADDRESS" | first

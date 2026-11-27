@@ -3,7 +3,7 @@
 
     bin/bitty ui            full-screen dashboard (q quit, r refresh, ↑/↓ history, enter opens the tx)
     bin/bitty ui --once     plain-text snapshot, for pipes and for Claude
-    --network sepolia|mainnet|base|arbitrum|robinhood, --vault 0x…   look at another network or vault than .env names
+    --network sepolia|mainnet|base|arbitrum|bsc|robinhood, --vault 0x…   look at another network or vault than .env names
 
 Chain reads go through bin/bitty (same .env, network and RPC as the skills); prices, the operation
 history and the value series come from the Bitty API the web app uses. Nothing here signs or sends,
@@ -48,7 +48,7 @@ ACTION_NAMES = {
     "setAssetManager": "Set asset manager", "updateRisk": "Update risk settings",
     "emergencyLock": "Emergency lock", "foreverLock": "Forever lock", "unlock": "Unlock",
     "updateAssets": "Update allowed assets", "updateProtocols": "Update protocols",
-    "setTokenAsGas": "Set gas tokens", "wrapNative": "Wrap ETH", "upgrade": "Upgrade vault",
+    "setTokenAsGas": "Set gas tokens", "wrapNative": "Wrap native coin", "upgrade": "Upgrade vault",
     "transferOwnership": "Transfer ownership", "settleOwnershipTransfer": "Ownership transferred",
     "activateVault": "Activate vault", "activateVaultByAsset": "Activate vault",
 }
@@ -128,6 +128,9 @@ class Vault:
         self.tx_explorer = env["TX_EXPLORER"]
         self.cow_api = env.get("COW_API", "")
         self.address_explorer = env["ADDRESS_EXPLORER"]
+        # the chain's coin and its wrapped token: ETH/WETH, BNB/WBNB on BSC
+        self.native = env.get("NATIVE", "ETH")
+        self.wrapped = env.get("WRAPPED_NATIVE", "WETH")
 
     def get(self, key):
         with self.lock:
@@ -243,9 +246,9 @@ class Vault:
         # Few at a time: the free RPCs (Robinhood's above all) rate-limit a burst.
         with ThreadPoolExecutor(max_workers=6) as ex:
             f = {s: ex.submit(bitty, "balance", a) for s, (a, _) in tokens.items()}
-            eth = ex.submit(bitty, "balance", "ETH")
+            native = ex.submit(bitty, "balance", "native")
             out = {s: num(v.result()) / 10 ** tokens[s][1] for s, v in f.items()}
-        out["ETH"] = num(eth.result()) / 1e18
+        out[self.native] = num(native.result()) / 1e18
         return out
 
     def _positions(self):
@@ -344,8 +347,9 @@ def assets(v):
     rows = []
     for s, amt in wallet.items():
         if amt:
-            ps = "WETH" if s == "ETH" else s
-            rows.append({"symbol": s, "where": "native, unwrapped" if s == "ETH" else "wallet",
+            is_native = s == v.native
+            ps = v.wrapped if is_native else s
+            rows.append({"symbol": s, "where": "native, unwrapped" if is_native else "wallet",
                          "amount": amt, "price": price.get(ps), "change": change.get(ps)})
     for p in positions:
         if p.get("symbol"):
@@ -718,7 +722,7 @@ def main():
         if flag in args:
             i = args.index(flag)
             if i + 1 >= len(args):
-                sys.exit("usage: bin/bitty ui [--network sepolia|mainnet|base|arbitrum|robinhood] [--vault 0x…] [--once]")
+                sys.exit("usage: bin/bitty ui [--network sepolia|mainnet|base|arbitrum|bsc|robinhood] [--vault 0x…] [--once]")
             os.environ[var] = args[i + 1]
     try:
         v = Vault()
