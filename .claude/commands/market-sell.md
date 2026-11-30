@@ -1,5 +1,6 @@
-Swap one asset for another inside a BittyVault at market, through the Uniswap Universal
-Router adapter. The route (Uniswap v3/v4, best of the pools) is built by the Bitty API.
+Swap one asset for another inside a BittyVault at market, through the network's universal-router
+adapter — Uniswap, or PancakeSwap on BSC (same interface). The route (best of the pools) is built by
+the Bitty API.
 
 **Usage:** `/market-sell <from_asset> <to_asset> <sell_amount|max> [slippage_bps]`
 
@@ -55,7 +56,7 @@ bin/bitty route <from_address> <to_address> <sell_amount_raw> <slippage_bps>
 ```
 
 It prints JSON. Stop with the reason when it has `"error"`, or when `"route"` is `null`
-(`Error: no Uniswap route for <from> → <to> at this size.`). Otherwise keep:
+(`Error: no route for <from> → <to> at this size.`). Otherwise keep:
 - `route` — the Universal Router route, passed to the vault as-is
 - `receive` — expected amount to land in the vault, after the 0.2% swap fee
 - `minReceive` — the floor: the swap reverts below it

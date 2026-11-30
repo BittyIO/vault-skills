@@ -25,15 +25,16 @@ bin/bitty call "lockLevel()(uint8)"
 
 ### 2. Wallet balances
 
-For each token of the network — `bin/bitty token WETH`, `WBTC`, `USDC`, `USDT` — read:
+For each token of the network — every line of `bin/bitty tokens` (`SYMBOL:address:decimals`) — read:
 
 ```bash
 bin/bitty balance <address>
 bin/bitty call "isAssetAllowed(address)(bool)" <address>
 ```
 
-Native ETH too (18 decimals): `bin/bitty balance ETH`. Protocols take WETH, not native ETH, so show
-it apart and, when it is non-zero, mention that anyone may wrap it into WETH with
+The native coin too (18 decimals): `bin/bitty balance native` — ETH, or BNB on BSC (`NATIVE` in
+`bin/bitty env`). Protocols take the wrapped token (`WRAPPED_NATIVE`: WETH, or WBNB), not the native
+coin, so show it apart and, when it is non-zero, mention that anyone may wrap it with
 `bin/bitty send "wrapNative()"` (after the user confirms).
 
 ### 3. Positions
@@ -78,7 +79,7 @@ Vault <vault> on <network>
 Wallet
   WETH   <amount>        (allowed)
   USDC   <amount>        (not on the allow list)
-  ETH    <amount>        (native — wrap before use)
+  <NATIVE> <amount>      (native — wrap before use)
 
 Lending
   Aave-v3  WETH  <amount>

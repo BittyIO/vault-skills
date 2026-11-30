@@ -392,9 +392,139 @@ protocols() {
 # Transactions
 # ---------------------------------------------------------------------------------------------
 
-# send <signature> [args…] — sends from the asset manager's key to the vault; prints the hash.
+# send <signature> [args…] — a call on the vault from the asset manager's key; prints the hash.
+#
+# Relayed, as the Bitty app relays the owner's calls: the key signs a ForwardRequest, Bitty's relayer
+# sends it, and the vault repays the gas from its stablecoin, out of the owner's daily gas budget. The
+# vault's forwarder checks the signature against whoever signed — owner or asset manager — and the vault
+# then applies the asset manager's own permissions, exactly as for a direct call. So the asset manager's
+# key never needs ETH (BNB on BSC) for a vault call.
+#
+# Falls back to a direct transaction, paid from the key, only when the relayer says this vault cannot
+# pay (stablecoin gas off, no stablecoin, budget used up…). `send --value …` sends the key's own ETH to
+# the vault (/fund-vault), which nothing but the key can pay for, so it always goes direct.
 send() {
   need_vault
+  case "${1:-}" in
+    --*) tx "$VAULT_ADDRESS" "$@"; return ;;
+  esac
+  local data
+  data=$(cast calldata "$@") || die "could not encode $1"
+  relay_send "$data" "$@"
+}
+
+# The relay's request lifetime: it is signed and submitted seconds apart. As the app's.
+RELAY_DEADLINE_SECONDS=600
+# The gas the request lets the vault call use: the estimate plus a third, within the app's bounds.
+RELAY_GAS_MIN=1000000
+RELAY_GAS_MAX=8000000
+
+# A stablecoin the vault may pay the relay fee in, as a hint: the relayer picks among every coin the
+# owner allows, this one first if it is one of them.
+fee_coin_hint() {
+  local s
+  for s in USDC USDT USDG; do
+    awk -F: -v s="$s" '$1 == s {print $2; found=1} END {exit !found}' <<<"$TOKENS" && return
+  done
+  echo "$ZERO"
+}
+
+# relay_send <calldata> <signature> [args…] — sign <calldata> on the vault as a ForwardRequest, have
+# Bitty's relayer send it, wait for it to land. The trailing arguments are only for the direct fallback.
+relay_send() {
+  need_vault
+  need_key
+  local data="$1"
+  shift
+  local forwarder nonce est gas deadline typed sig body res code json ok hash reason fallback detail
+
+  forwarder=$(cast call "$VAULT_ADDRESS" "trustedForwarder()(address)" 2>/dev/null) || forwarder=$FORWARDER
+  nonce=$(cast call "$forwarder" "nonceFor(address,address)(uint64)" "$ME" "$VAULT_ADDRESS" | first)
+
+  # Estimated as the key calling the vault directly: the vault sees the same sender either way. A call
+  # the vault refuses stops here, with its reason, before anything is signed or charged.
+  est=$(cast estimate --from "$ME" "$VAULT_ADDRESS" "$data" 2>&1) || die "the vault refuses this call: $est"
+  gas=$(python3 -c 'import sys; e=int(sys.argv[1]); print(min(max(e*4//3, int(sys.argv[2])), int(sys.argv[3])))' \
+    "$est" "$RELAY_GAS_MIN" "$RELAY_GAS_MAX")
+  deadline=$(( $(date +%s) + RELAY_DEADLINE_SECONDS ))
+
+  typed=$(python3 - "$CHAIN_ID" "$forwarder" "$ME" "$VAULT_ADDRESS" "$gas" "$nonce" "$deadline" "$data" <<'PY'
+import json, sys
+chain, fwd, me, vault, gas, nonce, deadline, data = sys.argv[1:]
+print(json.dumps({
+  "types": {
+    "EIP712Domain": [
+      {"name": "name", "type": "string"}, {"name": "version", "type": "string"},
+      {"name": "chainId", "type": "uint256"}, {"name": "verifyingContract", "type": "address"}],
+    "ForwardRequest": [
+      {"name": "from", "type": "address"}, {"name": "to", "type": "address"},
+      {"name": "value", "type": "uint256"}, {"name": "gas", "type": "uint256"},
+      {"name": "nonce", "type": "uint256"}, {"name": "deadline", "type": "uint48"},
+      {"name": "data", "type": "bytes"}]},
+  "primaryType": "ForwardRequest",
+  "domain": {"name": "BittyV1VaultForwarder", "version": "1", "chainId": int(chain), "verifyingContract": fwd},
+  "message": {"from": me, "to": vault, "value": "0", "gas": gas, "nonce": nonce, "deadline": int(deadline), "data": data},
+}))
+PY
+)
+  sig=$(cast wallet sign --private-key "$PRIVATE_KEY" --data "$typed") || die "could not sign the relay request"
+
+  body=$(python3 -c '
+import json, sys
+me, vault, gas, deadline, data, sig, coin = sys.argv[1:]
+print(json.dumps({"request": {"from": me, "to": vault, "value": "0", "gas": gas, "deadline": int(deadline),
+  "data": data, "signature": sig}, "stableCoinAddress": coin}))' \
+    "$ME" "$VAULT_ADDRESS" "$gas" "$deadline" "$data" "$sig" "$(fee_coin_hint)")
+
+  echo "Relaying through Bitty — the vault pays the network fee in stablecoin…" >&2
+  res=$(curl -s -m 90 -w '\n%{http_code}' -X POST \
+    "$BITTY_API/api/ethereum/vaults/relay?network=$NETWORK&version=$BITTY_VERSION" \
+    -H 'Content-Type: application/json' -d "$body") || die "could not reach the Bitty relayer. Nothing was signed on chain; try again."
+  code="${res##*$'\n'}"
+  json="${res%$'\n'*}"
+  { read -r ok; read -r hash; read -r reason; read -r fallback; read -r detail; } < <(python3 -c '
+import json, sys
+try: j = json.loads(sys.argv[1])
+except Exception: j = {}
+print("true" if j.get("ok") else "false"); print(j.get("hash") or ""); print(j.get("reason") or j.get("error") or "")
+print("true" if j.get("fallback") else "false"); print((j.get("code") or "").replace("\n", " "))' "$json")
+
+  if [ "$ok" = true ] && [ -n "$hash" ]; then
+    wait_receipt "$hash"
+    return
+  fi
+  if [ "$fallback" = true ]; then
+    echo "The vault cannot pay for this relay ($reason). Sending it directly from your key instead, which pays the gas in $NATIVE." >&2
+    direct_send "$@"
+    return
+  fi
+  die "the Bitty relayer refused it (HTTP $code: ${reason:-no reason}${detail:+, $detail}). Nothing was sent."
+}
+
+# wait_receipt <hash> — wait for a relayed transaction to land and say how it went.
+wait_receipt() {
+  local hash="$1" out status i
+  for i in $(seq 1 60); do
+    if out=$(cast receipt --async --json "$hash" 2>/dev/null) && [ -n "$out" ]; then
+      status=$(python3 -c 'import json,sys; print(json.load(sys.stdin).get("status",""))' <<<"$out")
+      [ "$status" = "0x1" ] || [ "$status" = "1" ] || die "transaction $hash reverted: $TX_EXPLORER$hash"
+      echo "Tx: $hash"
+      echo "    $TX_EXPLORER$hash"
+      return
+    fi
+    sleep 3
+  done
+  echo "Tx: $hash (sent; not confirmed yet)"
+  echo "    $TX_EXPLORER$hash"
+}
+
+# direct_send <signature> [args…] — the vault call as a plain transaction from the key, which pays the
+# gas. Stops first with what to do when the key has none, rather than a bare RPC error.
+direct_send() {
+  local bal
+  bal=$(cast balance "$ME" | first)
+  [ "$bal" != "0" ] ||
+    die "your key $ME has no $NATIVE for gas. Send a little $NATIVE to it, or ask the owner to turn on stablecoin gas for the vault in the Bitty app."
   tx "$VAULT_ADDRESS" "$@"
 }
 
@@ -620,7 +750,7 @@ bin/bitty — shared plumbing for the BittyVault skills (vaults 1.0.7 and later)
                                         adapter 1.1.0), paid at the next withdrawal
   route <in> <out> <amountRaw> [bps]    exact-in swap route from the Bitty API (JSON)
   call <signature> [args…]              read from the vault (cast call on VAULT_ADDRESS)
-  send <signature> [args…]              send a vault call from the asset manager's key
+  send <signature> [args…]              a vault call signed by the asset manager, relayed (vault pays gas)
   tx <to> <signature> [args…]           send to another contract from that key (setup only)
   limit <kind> <sell> <buy> <sellAmt> <buyAmt> <validTo>
                                         sign + post a CoW limit order; prints the order UID

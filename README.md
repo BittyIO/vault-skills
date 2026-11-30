@@ -31,7 +31,8 @@ git clone https://github.com/BittyIO/vault-skills
 cd vault-skills
 ```
 
-Per network, a `.env` in `sepolia/` or `mainnet/`:
+Per network, a `.env` in a folder named after it — `sepolia/`, `mainnet/`, `base/`, `arbitrum/`,
+`bsc/` or `robinhood/`:
 
 ```bash
 PRIVATE_KEY=            # the asset manager's hot-wallet key — never the owner's
@@ -41,7 +42,7 @@ RPC_URL=                # optional: your own node (or a local fork); wins over A
 ```
 
 Then open Claude Code in the repo (`claude`). It asks which network to use and stores the choice in
-`.env` as `NETWORK=sepolia|mainnet`. The skills in `.claude/commands/` load automatically.
+`.env` as `NETWORK=sepolia|mainnet|base|arbitrum|bsc|robinhood`. The skills in `.claude/commands/` load automatically.
 
 No key or vault yet? `/new-assetmanager` creates the key and saves it, and `/deploy-vault <owner>`
 prepares the owner's activation transaction. On Sepolia, `/quickstart <owner>` walks through all of it.
@@ -85,7 +86,7 @@ their own wallet (or do in the Bitty app).
 | `/stake` | `/stake <asset> <amount\|max>` | `YIELD` | Stake WETH in Lido or USDC in Sky |
 | `/unstake` | `/unstake <asset> <amount\|max>` | `YIELD` | Unstake (Sky at once; Lido requests a withdrawal) |
 | `/claim-withdrawals` | `/claim-withdrawals [id …]` | `YIELD` | Claim finalised Lido withdrawals |
-| `/market-sell` | `/market-sell <from> <to> <amount\|max> [slippage_bps]` | `MARKET_TRADE` | Market swap through the Uniswap Universal Router |
+| `/market-sell` | `/market-sell <from> <to> <amount\|max> [slippage_bps]` | `MARKET_TRADE` | Market swap through the universal router (Uniswap; PancakeSwap on BSC) |
 | `/limit-sell` | `/limit-sell <from> <to> <sell> <buy_min> [valid_for]` | `INTENT` | CoW limit sell |
 | `/limit-buy` | `/limit-buy <from> <to> <buy> <sell_max> [valid_for]` | `INTENT` | CoW limit buy |
 | `/twap-sell` | `/twap-sell <from> <to> <total> <min_per_part> <parts> <interval>` | `INTENT` | CoW TWAP sell |
@@ -97,17 +98,22 @@ their own wallet (or do in the Bitty app).
 7-day line, every asset with price, value and share, the owner, asset manager and every pending
 timelock with a countdown, open CoW orders, and the operation history (↑/↓ to move, enter opens
 the transaction). `bin/bitty ui --once` prints the same as plain text. It needs no key.
-`--network sepolia|mainnet|base|arbitrum|robinhood` and `--vault 0x…` look at another network or
+`--network sepolia|mainnet|base|arbitrum|bsc|robinhood` and `--vault 0x…` look at another network or
 vault than `.env` names.
 
 How the pieces fit:
 - **Protocols are read from the guard on chain** — nothing in this repo lists adapter addresses.
 - **Swaps** take a route the Bitty API builds (`/api/ethereum/trade/route`); the vault holds the
   trade to oracle value and the owner's daily loss allowance.
+- **Vault calls are relayed: the asset manager's key needs no ETH.** `bin/bitty send` signs each call
+  as a ForwardRequest and Bitty's relayer sends it, as the app does for the owner; the vault repays the
+  gas in stablecoin, out of the owner's daily gas budget, and applies the asset manager's permissions as
+  for a direct call. Only when the vault cannot pay (stablecoin gas off, no stablecoin, budget used up)
+  does it fall back to a direct transaction paid from the key. `/fund-vault` always sends from the key.
 - **CoW orders are gasless.** The asset manager signs a Bitty `VaultOrder` (the CoW order nested
   whole, with the vault named), and the vault is the ERC-1271 signer CoW checks at settlement. The
-  only transaction is a one-off `approveIntentSpender` per sell token. The owner enables CoW once in
-  the Bitty app, which creates the vault's CoW clone.
+  only transaction is a one-off `approveIntentSpender` per sell token, relayed like any vault call.
+  The owner enables CoW once in the Bitty app, which creates the vault's CoW clone.
 - **TWAPs** are signed once; part 0 is posted at once and the Bitty API posts each later part as its
   slot opens. Cancelling invalidates every part's UID on chain.
 - **`bin/bitty`** is the shared helper the skills call: network constants, the preflight, protocol
@@ -117,7 +123,7 @@ How the pieces fit:
 
 ## Contract addresses
 
-Same on Sepolia and mainnet:
+Same on every network:
 
 | Contract | Address |
 |----------|---------|
@@ -134,6 +140,20 @@ Tokens:
 | WBTC | `0x29f2D40B0605204364af54EC677bD022dA425d03` | `0x2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599` |
 | USDC | `0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238` | `0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48` |
 | USDT | `0xaA8E23Fb1079EA71e0a56F48a2aA51851D8433D0` | `0xdAC17F958D2ee523a2206206994597C13D831ec7` |
+
+On the other networks `bin/bitty tokens` lists the known tokens; any other one is passed by address.
+
+## BNB Smart Chain (BSC)
+
+- The native coin is **BNB**; the vault wraps it into **WBNB** (`0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c`),
+  and gas is paid in BNB when a call falls back to a direct transaction from the asset manager's key.
+  `/fund-vault` sends BNB there.
+- **USDT and USDC have 18 decimals** on BSC (6 elsewhere); `bin/bitty token` knows, so amounts are
+  converted right as long as they go through it.
+- `ETH` on BSC is a token, Binance-Peg ETH (`0x2170Ed0880ac9A755fd29B2688956BD959F933F8`), not the
+  native coin.
+- Protocols: Aave v3 (lending), PancakeSwap (market trades, same adapter interface as Uniswap's), CoW
+  Swap (limit and TWAP orders). No Lido or Sky, so `/stake` and `/unstake` find nothing to use.
 
 ## Known Sepolia limitations
 

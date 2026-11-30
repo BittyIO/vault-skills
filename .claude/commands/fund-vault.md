@@ -1,9 +1,11 @@
-Fund a BittyVault by sending ETH from the asset manager's wallet. The vault wraps it into WETH on
-arrival.
+Fund a BittyVault by sending the chain's native coin from the asset manager's wallet — ETH, or BNB
+on BSC. The vault wraps it on arrival (WETH, or WBNB on BSC).
 
-**Usage:** `/fund-vault [eth_amount]`
+**Usage:** `/fund-vault [amount]`
 
-- `[eth_amount]` — ETH to send (default `0.01`)
+- `[amount]` — native coin to send (default `0.01`)
+
+Below, `<native>` and `<wrapped>` are `NATIVE` and `WRAPPED_NATIVE` from `bin/bitty env`.
 
 Arguments: $ARGUMENTS
 
@@ -21,10 +23,10 @@ keeper, not on arrival. Any other token is funded with an ordinary ERC-20 `trans
 ### 1. Who pays
 
 ```bash
-bin/bitty env                                          # NETWORK, VAULT_ADDRESS
+bin/bitty env                                          # NETWORK, VAULT_ADDRESS, NATIVE, WRAPPED_NATIVE
 bin/bitty me                                           # → <payer>, the asset manager's address
 bin/bitty role                                         # must not be "owner"
-bin/bitty token WETH                                   # → <weth> 18 WETH
+bin/bitty token <wrapped>                              # → <weth> 18 <wrapped>
 ```
 
 - `VAULT_ADDRESS=<unset>` → stop: `Error: no vault yet — run /deploy-vault first.`
@@ -33,37 +35,37 @@ bin/bitty token WETH                                   # → <weth> 18 WETH
 
 No preflight: funding works before the manager's grant is in force.
 
-### 2. Enough ETH?
+### 2. Enough <native>?
 
 ```bash
 bin/bitty cast balance <payer> --ether
 ```
 
-Below `<eth_amount> + 0.005` (gas headroom) → stop:
+Below `<amount> + 0.005` (gas headroom) → stop:
 ```
-Error: <payer> holds <balance> ETH; it needs <eth_amount> plus gas.
+Error: <payer> holds <balance> <native>; it needs <amount> plus gas.
 ```
 On Sepolia, add: `Get Sepolia ETH from https://cloud.google.com/application/web3/faucet/ethereum/sepolia`.
-On mainnet, say this is real ETH.
+On any other network, say this is real <native>.
 
 ### 3. Preview and confirm
 
 ```bash
-bin/bitty balance <weth>                               # the vault's WETH before
+bin/bitty balance <weth>                               # the vault's <wrapped> before
 ```
 
 ```
 Fund vault
   Vault : <vault>
-  Send  : <eth_amount> ETH from <payer>, wrapped to WETH by the vault
+  Send  : <amount> <native> from <payer>, wrapped to <wrapped> by the vault
 ```
 
-Ask: `Send <eth_amount> ETH to the vault? (yes/no)`. Stop on anything but yes.
+Ask: `Send <amount> <native> to the vault? (yes/no)`. Stop on anything but yes.
 
 ### 4. Send
 
 ```bash
-bin/bitty send --value <eth_amount>ether
+bin/bitty send --value <amount>ether      # "ether" is cast's unit for 10^18 — BNB too
 ```
 
 ### 5. Result
@@ -75,6 +77,6 @@ bin/bitty balance <weth>
 ```
 Vault funded!
   Tx         : <hash and explorer link>
-  Sent       : <eth_amount> ETH (wrapped to WETH)
-  Vault WETH : <before> → <after>   (bin/bitty human <raw> 18)
+  Sent       : <amount> <native> (wrapped to <wrapped>)
+  Vault <wrapped> : <before> → <after>   (bin/bitty human <raw> 18)
 ```

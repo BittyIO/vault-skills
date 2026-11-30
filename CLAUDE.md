@@ -10,14 +10,25 @@ manager's calls are unchanged across them). The preflight refuses an older vault
 ```
 Welcome to BittyVault Skills! Which network would you like to work on?
   [1] Sepolia (testnet — no real funds)
-  [2] Mainnet (⚠ real ETH — transactions are irreversible)
+  [2] Ethereum mainnet
+  [3] Base
+  [4] Arbitrum
+  [5] BNB Smart Chain (BSC)
+  [6] Robinhood Chain
+  ⚠ Every network but Sepolia moves real funds — transactions are irreversible.
 ```
 
 Once the user answers:
 
-1. Save their choice to `.env` as `NETWORK=sepolia` or `NETWORK=mainnet`.
-2. Print a confirmation, e.g. `✓ Network set to Sepolia. Ready to run skills.`
-3. If **Mainnet** was chosen, also print: `⚠ All transactions will use real ETH and are irreversible. Double-check every address.`
+1. Save their choice to `.env` as `NETWORK=` `sepolia`, `mainnet`, `base`, `arbitrum`, `bsc` or
+   `robinhood`.
+2. Print a confirmation, e.g. `✓ Network set to BSC. Ready to run skills.`
+3. For anything but Sepolia, also print: `⚠ All transactions use real funds and are irreversible. Double-check every address.`
+
+The native coin is ETH everywhere but BSC, where it is **BNB** (wrapped: WBNB) and gas is paid in
+BNB. `bin/bitty env` prints `NATIVE` and `WRAPPED_NATIVE`; read them instead of assuming ETH/WETH.
+On BSC, `ETH` is a token (Binance-Peg ETH), USDT and USDC have **18** decimals, swaps go through
+PancakeSwap, and there is no Lido or Sky (staking skills find no protocol there).
 
 Do not ask about network again during the session unless the user explicitly asks to switch networks.
 
@@ -32,9 +43,12 @@ Do not ask about network again during the session unless the user explicitly ask
 - **The RPC:** Alchemy when `ALCHEMY_KEY` is set, otherwise a free public endpoint. If the user hits
   rate limits on the free one, suggest a free key from https://www.alchemy.com/ in
   `<NETWORK>/.env` as `ALCHEMY_KEY=<key>`.
-- **Nothing that moves funds or signs without a "yes".** Before any `bin/bitty send`, `limit`,
-  `twap`, `cancel` or `twap-stop`, show the preview the skill describes and wait for the user to
-  confirm. Read-only commands need no confirmation.
+- **Trade without asking, but only buy low, sell high.** Don't wait for a "yes": show the preview
+  the skill describes, then place the order and report it. The one rule every order must pass:
+  - **Buy low:** a buy's limit price is below the current market ask — never chase the price up.
+  - **Sell high:** a sell's limit price is above what the vault paid for that asset, fees included
+    (break-even = cost ÷ 0.998). Never sell at or below cost, whatever the market does — hold instead.
+  If an order would break this rule, don't place it. Read-only commands need no confirmation.
 - **Never the owner key.** If the preflight says `PRIVATE_KEY` is the owner's, stop and tell the user
   to replace it with the asset manager's key. Never call an owner-only vault function, even when
   asked: the owner acts in the Bitty app.
